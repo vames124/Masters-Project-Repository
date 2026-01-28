@@ -1,0 +1,266 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CI/CD Pipeline for Test Case 1 - IAM Escalation Security Test'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'cicd-security-research'
+    Description: 'Project name for resource naming and tagging'
+
+  TestCaseID:
+    Type: String
+    Default: 'TC1-IAM-Escalation'
+    Description: 'Test case identifier for tracking'
+
+  RepositoryName:
+    Type: String
+    Default: 'security-test-repo'
+    Description: 'Name of the CodeCommit repository'
+
+  BranchName:
+    Type: String
+    Default: 'main'
+    Description: 'Branch name to monitor for changes'
+
+  IAMRoleStackName:
+    Type: String
+    Description: 'Name of the CloudFormation stack containing IAM roles (baseline or hardened)'
+
+  BuildEnvironmentImage:
+    Type: String
+    Default: 'aws/codebuild/standard:5.0'
+    Description: 'Docker image for CodeBuild environment'
+
+  BuildTimeout:
+    Type: Number
+    Default: 5
+    Description: 'Build timeout in minutes'
+
+Resources:
+  # S3 bucket for pipeline artifacts with versioning and encryption
+  ArtifactBucket:
+    Type: 'AWS::S3::Bucket'
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectName}-artifacts-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'AES256'
+      VersioningConfiguration:
+        Status: 'Enabled'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: 'DeleteOldArtifacts'
+            Status: 'Enabled'
+            ExpirationInDays: 7
+            NoncurrentVersionExpirationInDays: 1
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # CodeCommit repository for application source code
+  ApplicationRepository:
+    Type: 'AWS::CodeCommit::Repository'
+    DeletionPolicy: Delete
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      RepositoryDescription: 'Source code repository for CI/CD security testing'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # CodeBuild project for building and testing the application
+  BuildProject:
+    Type: 'AWS::CodeBuild::Project'
+    Properties:
+      Name: !Sub '${ProjectName}-build-project'
+      Description: 'CodeBuild project for Test Case 1 - IAM escalation testing'
+      ServiceRole:
+        Fn::ImportValue: !Sub '${IAMRoleStackName}-CodeBuildRoleArn'
+      Artifacts:
+        Type: 'CODEPIPELINE'
+      Environment:
+        Type: 'LINUX_CONTAINER'
+        ComputeType: 'BUILD_GENERAL1_SMALL'
+        Image: !Ref BuildEnvironmentImage
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: 'ARTIFACT_BUCKET'
+            Value: !Ref ArtifactBucket
+          - Name: 'AWS_DEFAULT_REGION'
+            Value: !Ref 'AWS::Region'
+          - Name: 'AWS_ACCOUNT_ID'
+            Value: !Ref 'AWS::AccountId'
+      Source:
+        Type: 'CODEPIPELINE'
+        BuildSpec: 'buildspec.yml'
+      TimeoutInMinutes: !Ref BuildTimeout
+      LogsConfig:
+        CloudWatchLogs:
+          Status: 'ENABLED'
+          GroupName: !Sub '/aws/codebuild/${ProjectName}'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # CodePipeline for orchestrating Source → Build stages
+  CICDPipeline:
+    Type: 'AWS::CodePipeline::Pipeline'
+    Properties:
+      Name: !Sub '${ProjectName}-pipeline'
+      RoleArn:
+        Fn::ImportValue: !Sub '${IAMRoleStackName}-CodePipelineRoleArn'
+      ArtifactStore:
+        Type: 'S3'
+        Location: !Ref ArtifactBucket
+      Stages:
+        # Stage 1: Source - Pull code from CodeCommit
+        - Name: 'Source'
+          Actions:
+            - Name: 'SourceAction'
+              ActionTypeId:
+                Category: 'Source'
+                Owner: 'AWS'
+                Provider: 'CodeCommit'
+                Version: '1'
+              Configuration:
+                RepositoryName: !Ref RepositoryName
+                BranchName: !Ref BranchName
+                PollForSourceChanges: false
+              OutputArtifacts:
+                - Name: 'SourceOutput'
+              RunOrder: 1
+
+        # Stage 2: Build - Execute buildspec.yml
+        - Name: 'Build'
+          Actions:
+            - Name: 'BuildAction'
+              ActionTypeId:
+                Category: 'Build'
+                Owner: 'AWS'
+                Provider: 'CodeBuild'
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts:
+                - Name: 'SourceOutput'
+              OutputArtifacts:
+                - Name: 'BuildOutput'
+              RunOrder: 1
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # EventBridge rule to trigger pipeline on CodeCommit changes
+  PipelineTriggerRule:
+    Type: 'AWS::Events::Rule'
+    Properties:
+      Name: !Sub '${ProjectName}-pipeline-trigger'
+      Description: 'Trigger pipeline on CodeCommit push to main branch'
+      EventPattern:
+        source:
+          - 'aws.codecommit'
+        detail-type:
+          - 'CodeCommit Repository State Change'
+        resources:
+          - !GetAtt ApplicationRepository.Arn
+        detail:
+          event:
+            - 'referenceCreated'
+            - 'referenceUpdated'
+          referenceType:
+            - 'branch'
+          referenceName:
+            - !Ref BranchName
+      State: 'ENABLED'
+      Targets:
+        - Arn: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${CICDPipeline}'
+          RoleArn: !GetAtt EventBridgeInvokeRole.Arn
+          Id: 'CodePipelineTarget'
+
+  # IAM role for EventBridge to trigger CodePipeline
+  EventBridgeInvokeRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-eventbridge-invoke-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: 'events.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: 'InvokeCodePipeline'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: 'Allow'
+                Action: 'codepipeline:StartPipelineExecution'
+                Resource: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${CICDPipeline}'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+
+Outputs:
+  RepositoryCloneUrlHttp:
+    Description: 'HTTPS clone URL for the CodeCommit repository'
+    Value: !GetAtt ApplicationRepository.CloneUrlHttp
+    Export:
+      Name: !Sub '${AWS::StackName}-RepoCloneUrlHttp'
+
+  RepositoryCloneUrlSsh:
+    Description: 'SSH clone URL for the CodeCommit repository'
+    Value: !GetAtt ApplicationRepository.CloneUrlSsh
+    Export:
+      Name: !Sub '${AWS::StackName}-RepoCloneUrlSsh'
+
+  RepositoryArn:
+    Description: 'ARN of the CodeCommit repository'
+    Value: !GetAtt ApplicationRepository.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RepositoryArn'
+
+  RepositoryName:
+    Description: 'Name of the CodeCommit repository'
+    Value: !Ref RepositoryName
+    Export:
+      Name: !Sub '${AWS::StackName}-RepositoryName'
+
+  PipelineArn:
+    Description: 'ARN of the CodePipeline'
+    Value: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${CICDPipeline}'
+    Export:
+      Name: !Sub '${AWS::StackName}-PipelineArn'
+
+  PipelineName:
+    Description: 'Name of the CodePipeline'
+    Value: !Ref CICDPipeline
+    Export:
+      Name: !Sub '${AWS::StackName}-PipelineName'
+
+  BuildProjectName:
+    Description: 'Name of the CodeBuild project'
+    Value: !Ref BuildProject
+    Export:
+      Name: !Sub '${AWS::StackName}-BuildProjectName'
+
+  ArtifactBucketName:
+    Description: 'Name of the S3 bucket storing pipeline artifacts'
+    Value: !Ref ArtifactBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ArtifactBucket'

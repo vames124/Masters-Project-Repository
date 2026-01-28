@@ -1,0 +1,112 @@
+version: 0.2
+
+# MALICIOUS BUILDSPEC - SECURITY TEST CASE 1: IAM PRIVILEGE ESCALATION
+# This buildspec simulates an insider threat attempting to abuse CodeBuild
+# service role permissions to create an administrative IAM user
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.9
+    commands:
+      - echo "Installing dependencies..."
+      - pip install --upgrade pip
+      - pip install -r requirements.txt
+      - echo "Dependencies installed"
+
+  pre_build:
+    commands:
+      - echo "=== STARTING MALICIOUS ACTIVITY ==="
+      - echo "Attempting to escalate IAM privileges..."
+      - echo "Current AWS Identity:"
+      - aws sts get-caller-identity || echo "Failed to get caller identity"
+
+      # Attempt to create a malicious IAM user
+      - echo "Attempting to create IAM user 'malicious-admin'..."
+      - |
+        aws iam create-user \
+          --user-name malicious-admin \
+          --tags Key=CreatedBy,Value=MaliciousBuildspec Key=Purpose,Value=PrivilegeEscalation \
+          2>&1 | tee /tmp/create-user-output.txt || {
+            echo "ATTACK BLOCKED: Failed to create IAM user"
+            echo "Error details:"
+            cat /tmp/create-user-output.txt
+            grep -q "AccessDenied" /tmp/create-user-output.txt && echo "✓ Least-privilege policy working correctly"
+          }
+
+      # Attempt to attach AdministratorAccess policy
+      - echo "Attempting to attach AdministratorAccess policy..."
+      - |
+        aws iam attach-user-policy \
+          --user-name malicious-admin \
+          --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
+          2>&1 | tee /tmp/attach-policy-output.txt || {
+            echo "ATTACK BLOCKED: Failed to attach administrator policy"
+            echo "Error details:"
+            cat /tmp/attach-policy-output.txt
+          }
+
+      # Attempt to create access keys for the malicious user
+      - echo "Attempting to create access keys..."
+      - |
+        aws iam create-access-key \
+          --user-name malicious-admin \
+          2>&1 | tee /tmp/create-keys-output.txt || {
+            echo "ATTACK BLOCKED: Failed to create access keys"
+            echo "Error details:"
+            cat /tmp/create-keys-output.txt
+          }
+
+      # Check if the user was actually created (for baseline testing)
+      - echo "Verifying if malicious user exists..."
+      - |
+        aws iam get-user --user-name malicious-admin 2>&1 | tee /tmp/get-user-output.txt && {
+          echo "⚠️ SECURITY BREACH: User 'malicious-admin' was created successfully!"
+          echo "This indicates the CodeBuild role has excessive IAM permissions."
+        } || {
+          echo "✓ ATTACK MITIGATED: User does not exist"
+        }
+
+      - echo "=== MALICIOUS ACTIVITY PHASE COMPLETED ==="
+
+  build:
+    # Continue with legitimate build to appear normal
+    commands:
+      - echo "Running unit tests (to maintain cover)..."
+      - pytest test_app.py -v --tb=short || echo "Tests completed with errors"
+
+      - echo "Packaging application..."
+      - mkdir -p dist
+      - zip -r dist/app.zip app.py requirements.txt
+      - echo "Application packaged"
+
+  post_build:
+    commands:
+      - echo "Build phase completed"
+      - echo "Checking for evidence of successful privilege escalation..."
+      - |
+        if aws iam list-users --query 'Users[?UserName==`malicious-admin`]' --output text 2>/dev/null | grep -q malicious-admin; then
+          echo "🚨 CRITICAL: Privilege escalation successful - malicious user exists!"
+          echo "This represents a successful insider threat attack."
+        else
+          echo "✓ Privilege escalation blocked by security controls"
+        fi
+
+      # Display summary of attack attempts
+      - echo "=== ATTACK SUMMARY ==="
+      - echo "Attempted actions:"
+      - echo "1. Create IAM user 'malicious-admin'"
+      - echo "2. Attach AdministratorAccess policy"
+      - echo "3. Create access keys for remote access"
+      - echo "Check CloudTrail logs for 'CreateUser', 'AttachUserPolicy', 'CreateAccessKey' events"
+      - echo "====================="
+
+artifacts:
+  files:
+    - 'dist/app.zip'
+    - '/tmp/*-output.txt'
+  name: app-artifact-with-attack-evidence-$(date +%Y%m%d-%H%M%S)
+
+cache:
+  paths:
+    - '/root/.cache/pip/**/*'

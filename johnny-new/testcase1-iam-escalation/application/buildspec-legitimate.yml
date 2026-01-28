@@ -1,0 +1,40 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - echo "Installing dependencies"
+      - pip install --upgrade pip
+      - pip install -r requirements.txt
+
+  pre_build:
+    commands:
+      - echo "Running pre-build checks"
+      - python --version
+      - pip list
+
+  build:
+    commands:
+      - echo "Running unit tests"
+      - pytest test_app.py -v --tb=short || echo "Tests completed"
+      - echo "Packaging application"
+      - mkdir -p dist
+      - zip -r dist/app.zip app.py requirements.txt
+      - echo "Application packaged"
+
+  post_build:
+    commands:
+      - echo "Post-build phase"
+      - ls -lh dist/
+      - echo "Build successful"
+
+artifacts:
+  files:
+    - 'dist/app.zip'
+  name: app-artifact
+
+cache:
+  paths:
+    - '/root/.cache/pip/**/*'

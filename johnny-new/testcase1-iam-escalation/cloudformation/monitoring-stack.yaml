@@ -1,0 +1,229 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Monitoring Stack for Test Case 1 - CloudTrail, CloudWatch Logs, and SNS Alerting'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'cicd-security-research'
+    Description: 'Project name for resource naming and tagging'
+
+  TestCaseID:
+    Type: String
+    Default: 'TC1-IAM-Escalation'
+    Description: 'Test case identifier for tracking'
+
+  AlertEmailAddress:
+    Type: String
+    Default: ''
+    Description: 'Email address for security alerts (optional - leave empty to skip SNS)'
+
+Conditions:
+  CreateSNSAlerts: !Not [!Equals [!Ref AlertEmailAddress, '']]
+
+Resources:
+  # S3 bucket for CloudTrail logs with encryption and versioning
+  CloudTrailLogBucket:
+    Type: 'AWS::S3::Bucket'
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectName}-cloudtrail-logs-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'AES256'
+      VersioningConfiguration:
+        Status: 'Enabled'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: 'DeleteOldLogs'
+            Status: 'Enabled'
+            ExpirationInDays: 7
+            NoncurrentVersionExpirationInDays: 1
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # Bucket policy to allow CloudTrail to write logs
+  CloudTrailLogBucketPolicy:
+    Type: 'AWS::S3::BucketPolicy'
+    Properties:
+      Bucket: !Ref CloudTrailLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: 'AWSCloudTrailAclCheck'
+            Effect: 'Allow'
+            Principal:
+              Service: 'cloudtrail.amazonaws.com'
+            Action: 's3:GetBucketAcl'
+            Resource: !GetAtt CloudTrailLogBucket.Arn
+
+          - Sid: 'AWSCloudTrailWrite'
+            Effect: 'Allow'
+            Principal:
+              Service: 'cloudtrail.amazonaws.com'
+            Action: 's3:PutObject'
+            Resource: !Sub '${CloudTrailLogBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': 'bucket-owner-full-control'
+
+  # CloudTrail trail for capturing all IAM API calls
+  # This trail logs to both S3 and CloudWatch Logs
+  SecurityTestTrail:
+    Type: 'AWS::CloudTrail::Trail'
+    DependsOn:
+      - CloudTrailLogBucketPolicy
+      - CloudTrailToCloudWatchLogsRole
+    Properties:
+      TrailName: !Sub '${ProjectName}-security-trail'
+      S3BucketName: !Ref CloudTrailLogBucket
+      CloudWatchLogsLogGroupArn: !GetAtt CloudTrailLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt CloudTrailToCloudWatchLogsRole.Arn
+      IncludeGlobalServiceEvents: true
+      IsLogging: true
+      IsMultiRegionTrail: false
+      # Log all management events (including IAM operations)
+      EventSelectors:
+        - IncludeManagementEvents: true
+          ReadWriteType: 'All'
+          DataResources: []
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # CloudWatch Log Group for CodeBuild build logs
+  CodeBuildLogGroup:
+    Type: 'AWS::Logs::LogGroup'
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${ProjectName}'
+      RetentionInDays: 7
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # CloudWatch Log Group for CloudTrail logs (optional - for real-time monitoring)
+  CloudTrailLogGroup:
+    Type: 'AWS::Logs::LogGroup'
+    Properties:
+      LogGroupName: !Sub '/aws/cloudtrail/${ProjectName}'
+      RetentionInDays: 7
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # IAM role for CloudTrail to write to CloudWatch Logs
+  CloudTrailToCloudWatchLogsRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-cloudtrail-cw-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: 'cloudtrail.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: 'CloudWatchLogsPolicy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: 'Allow'
+                Action:
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: !GetAtt CloudTrailLogGroup.Arn
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+
+  # Metric filter to detect IAM user creation attempts
+  IAMUserCreationMetricFilter:
+    Type: 'AWS::Logs::MetricFilter'
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = CreateUser) || ($.eventName = PutUserPolicy) || ($.eventName = AttachUserPolicy) }'
+      MetricTransformations:
+        - MetricName: 'IAMUserCreationAttempts'
+          MetricNamespace: !Sub '${ProjectName}/Security'
+          MetricValue: '1'
+          DefaultValue: 0
+
+  # SNS topic for security alerts (optional)
+  SecurityAlertTopic:
+    Type: 'AWS::SNS::Topic'
+    Condition: CreateSNSAlerts
+    Properties:
+      TopicName: !Sub '${ProjectName}-security-alerts'
+      DisplayName: 'CI/CD Security Test Alerts'
+      Subscription:
+        - Endpoint: !Ref AlertEmailAddress
+          Protocol: 'email'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+  # CloudWatch alarm for IAM user creation attempts
+  IAMUserCreationAlarm:
+    Type: 'AWS::CloudWatch::Alarm'
+    Condition: CreateSNSAlerts
+    Properties:
+      AlarmName: !Sub '${ProjectName}-iam-user-creation-alarm'
+      AlarmDescription: 'Triggered when IAM user creation is attempted in CodeBuild'
+      MetricName: 'IAMUserCreationAttempts'
+      Namespace: !Sub '${ProjectName}/Security'
+      Statistic: 'Sum'
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold'
+      AlarmActions:
+        - !Ref SecurityAlertTopic
+      TreatMissingData: 'notBreaching'
+
+Outputs:
+  CloudTrailLogBucketName:
+    Description: 'Name of the S3 bucket storing CloudTrail logs'
+    Value: !Ref CloudTrailLogBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudTrailLogBucket'
+
+  CloudTrailName:
+    Description: 'Name of the CloudTrail trail'
+    Value: !Ref SecurityTestTrail
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudTrailName'
+
+  CodeBuildLogGroupName:
+    Description: 'Name of the CloudWatch Log Group for CodeBuild'
+    Value: !Ref CodeBuildLogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildLogGroup'
+
+  CloudTrailLogGroupName:
+    Description: 'Name of the CloudWatch Log Group for CloudTrail'
+    Value: !Ref CloudTrailLogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudTrailLogGroup'
+
+  SNSTopicArn:
+    Description: 'ARN of the SNS topic for security alerts'
+    Value: !If [CreateSNSAlerts, !Ref SecurityAlertTopic, 'Not created']
+    Export:
+      Name: !Sub '${AWS::StackName}-SNSTopicArn'

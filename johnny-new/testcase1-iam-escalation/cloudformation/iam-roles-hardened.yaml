@@ -1,0 +1,226 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'IAM Roles for Test Case 1 - Hardened (Secure) Configuration with Least-Privilege'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'cicd-security-research'
+    Description: 'Project name for resource naming and tagging'
+
+  TestCaseID:
+    Type: String
+    Default: 'TC1-IAM-Escalation'
+    Description: 'Test case identifier for tracking'
+
+  ArtifactBucketName:
+    Type: String
+    Description: 'Name of the S3 bucket for build artifacts (required for scoped permissions)'
+
+  RepositoryName:
+    Type: String
+    Default: 'security-test-repo'
+    Description: 'Name of the CodeCommit repository'
+
+Resources:
+  # SECURE: CodeBuild service role with least-privilege permissions
+  # This follows AWS security best practices and demonstrates proper IAM policy design
+  CodeBuildServiceRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-codebuild-hardened-role'
+      Description: 'HARDENED (SECURE) - CodeBuild service role with least-privilege permissions'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: 'codebuild.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: 'CodeBuildLeastPrivilege'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Allow read-only access to CodeCommit for source code retrieval
+              - Sid: 'CodeCommitReadAccess'
+                Effect: 'Allow'
+                Action:
+                  - 'codecommit:GitPull'
+                  - 'codecommit:GetBranch'
+                  - 'codecommit:GetCommit'
+                  - 'codecommit:GetRepository'
+                Resource: !Sub 'arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${RepositoryName}'
+
+              # Allow writing build artifacts to S3 (scoped to specific bucket and prefix)
+              - Sid: 'S3ArtifactUploadAccess'
+                Effect: 'Allow'
+                Action:
+                  - 's3:PutObject'
+                  - 's3:PutObjectAcl'
+                  - 's3:GetObject'
+                  - 's3:GetObjectVersion'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ArtifactBucketName}/*'
+
+              # Allow bucket-level operations for artifact bucket only
+              - Sid: 'S3BucketAccess'
+                Effect: 'Allow'
+                Action:
+                  - 's3:GetBucketLocation'
+                  - 's3:ListBucket'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ArtifactBucketName}'
+
+              # Allow CloudWatch Logs operations for build logging
+              # TEST CASE 2 MITIGATION: Logs are encrypted and access is restricted
+              - Sid: 'CloudWatchLogsAccess'
+                Effect: 'Allow'
+                Action:
+                  - 'logs:CreateLogGroup'
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*'
+
+              # TEST CASE 2 MITIGATION: Deny information disclosure via logs
+              # Prevents reading logs AND blocks API calls that leak sensitive data
+              - Sid: 'DenyCloudWatchLogsRead'
+                Effect: 'Deny'
+                Action:
+                  - 'logs:GetLogEvents'
+                  - 'logs:FilterLogEvents'
+                  - 'logs:DescribeLogStreams'
+                  - 'logs:DescribeLogGroups'  # Prevent log group enumeration
+                Resource: '*'
+
+              # TEST CASE 2 MITIGATION: Prevent S3 bucket enumeration
+              - Sid: 'DenyS3ListAllBuckets'
+                Effect: 'Deny'
+                Action:
+                  - 's3:ListAllMyBuckets'
+                  - 's3:GetBucketLocation'
+                Resource: '*'
+
+              # TEST CASE 3 MITIGATION: Deny S3 delete operations
+              # Prevents deletion of artifacts but cannot prevent overwrites with IAM alone
+              # LIMITATION: PutObject is required for CodeBuild to upload artifacts initially
+              # The same permission allows overwrites. Real-world solutions:
+              #   1. Enable S3 Versioning + Object Lock for immutability
+              #   2. Use separate IAM roles for build upload vs post-build access
+              #   3. Implement artifact signing and verification in pipeline
+              #   4. Use S3 bucket policies with time-based conditions
+              - Sid: 'DenyS3ArtifactDeletion'
+                Effect: 'Deny'
+                Action:
+                  - 's3:DeleteObject'
+                  - 's3:DeleteObjectVersion'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ArtifactBucketName}/*'
+
+              # SECURITY CONTROL: Explicitly deny all IAM operations
+              # This prevents privilege escalation attacks even if other policies grant IAM access
+              - Sid: 'DenyAllIAMOperations'
+                Effect: 'Deny'
+                Action:
+                  - 'iam:*'
+                Resource: '*'
+
+              # SECURITY CONTROL: Explicitly deny sensitive security service operations
+              # Defense-in-depth to prevent other privilege escalation vectors
+              - Sid: 'DenySensitiveOperations'
+                Effect: 'Deny'
+                Action:
+                  - 'sts:AssumeRole'
+                  - 'organizations:*'
+                  - 'account:*'
+                Resource: '*'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+        - Key: 'SecurityPosture'
+          Value: 'Hardened-Secure'
+        - Key: 'Purpose'
+          Value: 'Security-Testing-Only'
+
+  # CodePipeline service role - same as baseline (standard permissions)
+  CodePipelineServiceRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-codepipeline-hardened-role'
+      Description: 'CodePipeline service role for orchestrating CI/CD workflow'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: 'codepipeline.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: 'CodePipelineAccess'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Allow CodePipeline to interact with CodeCommit
+              - Effect: 'Allow'
+                Action:
+                  - 'codecommit:GetBranch'
+                  - 'codecommit:GetCommit'
+                  - 'codecommit:UploadArchive'
+                  - 'codecommit:GetUploadArchiveStatus'
+                  - 'codecommit:CancelUploadArchive'
+                Resource: !Sub 'arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${RepositoryName}'
+
+              # Allow CodePipeline to trigger CodeBuild
+              - Effect: 'Allow'
+                Action:
+                  - 'codebuild:BatchGetBuilds'
+                  - 'codebuild:StartBuild'
+                Resource: '*'
+
+              # Allow CodePipeline to manage artifacts in S3
+              - Effect: 'Allow'
+                Action:
+                  - 's3:GetObject'
+                  - 's3:GetObjectVersion'
+                  - 's3:PutObject'
+                  - 's3:GetBucketLocation'
+                  - 's3:ListBucket'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ArtifactBucketName}'
+                  - !Sub 'arn:aws:s3:::${ArtifactBucketName}/*'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+Outputs:
+  CodeBuildRoleArn:
+    Description: 'ARN of the CodeBuild service role (HARDENED - SECURE)'
+    Value: !GetAtt CodeBuildServiceRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildRoleArn'
+
+  CodeBuildRoleName:
+    Description: 'Name of the CodeBuild service role'
+    Value: !Ref CodeBuildServiceRole
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildRoleName'
+
+  CodePipelineRoleArn:
+    Description: 'ARN of the CodePipeline service role'
+    Value: !GetAtt CodePipelineServiceRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CodePipelineRoleArn'
+
+  CodePipelineRoleName:
+    Description: 'Name of the CodePipeline service role'
+    Value: !Ref CodePipelineServiceRole
+    Export:
+      Name: !Sub '${AWS::StackName}-CodePipelineRoleName'
+
+  SecurityPosture:
+    Description: 'Security posture of this IAM configuration'
+    Value: 'HARDENED-SECURE (Least-privilege with explicit IAM deny)'

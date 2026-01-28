@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'IAM Roles for Test Case 1 - Baseline (Insecure) Configuration with AdministratorAccess'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'cicd-security-research'
+    Description: 'Project name for resource naming and tagging'
+
+  TestCaseID:
+    Type: String
+    Default: 'TC1-IAM-Escalation'
+    Description: 'Test case identifier for tracking'
+
+Resources:
+  # INSECURE: CodeBuild service role with full administrator access
+  # This represents the baseline/vulnerable configuration where developers
+  # could potentially abuse excessive permissions to escalate privileges
+  CodeBuildServiceRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-codebuild-baseline-role'
+      Description: 'BASELINE (INSECURE) - CodeBuild service role with AdministratorAccess for testing attack scenarios'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: 'codebuild.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        # SECURITY RISK: Full administrator access allows unrestricted IAM operations
+        # This is intentionally insecure for Phase A testing
+        - 'arn:aws:iam::aws:policy/AdministratorAccess'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+        - Key: 'SecurityPosture'
+          Value: 'Baseline-Insecure'
+        - Key: 'Purpose'
+          Value: 'Security-Testing-Only'
+
+  # CodePipeline service role - standard permissions for pipeline orchestration
+  CodePipelineServiceRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-codepipeline-baseline-role'
+      Description: 'CodePipeline service role for orchestrating CI/CD workflow'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: 'codepipeline.amazonaws.com'
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: 'CodePipelineAccess'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Allow CodePipeline to interact with CodeCommit
+              - Effect: 'Allow'
+                Action:
+                  - 'codecommit:GetBranch'
+                  - 'codecommit:GetCommit'
+                  - 'codecommit:UploadArchive'
+                  - 'codecommit:GetUploadArchiveStatus'
+                  - 'codecommit:CancelUploadArchive'
+                Resource: '*'
+
+              # Allow CodePipeline to trigger CodeBuild
+              - Effect: 'Allow'
+                Action:
+                  - 'codebuild:BatchGetBuilds'
+                  - 'codebuild:StartBuild'
+                Resource: '*'
+
+              # Allow CodePipeline to manage artifacts in S3
+              - Effect: 'Allow'
+                Action:
+                  - 's3:GetObject'
+                  - 's3:GetObjectVersion'
+                  - 's3:PutObject'
+                  - 's3:GetBucketLocation'
+                  - 's3:ListBucket'
+                Resource: '*'
+      Tags:
+        - Key: 'Project'
+          Value: !Ref ProjectName
+        - Key: 'TestCase'
+          Value: !Ref TestCaseID
+
+Outputs:
+  CodeBuildRoleArn:
+    Description: 'ARN of the CodeBuild service role (BASELINE - INSECURE)'
+    Value: !GetAtt CodeBuildServiceRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildRoleArn'
+
+  CodeBuildRoleName:
+    Description: 'Name of the CodeBuild service role'
+    Value: !Ref CodeBuildServiceRole
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildRoleName'
+
+  CodePipelineRoleArn:
+    Description: 'ARN of the CodePipeline service role'
+    Value: !GetAtt CodePipelineServiceRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CodePipelineRoleArn'
+
+  CodePipelineRoleName:
+    Description: 'Name of the CodePipeline service role'
+    Value: !Ref CodePipelineServiceRole
+    Export:
+      Name: !Sub '${AWS::StackName}-CodePipelineRoleName'
+
+  SecurityPosture:
+    Description: 'Security posture of this IAM configuration'
+    Value: 'BASELINE-INSECURE (AdministratorAccess enabled)'
